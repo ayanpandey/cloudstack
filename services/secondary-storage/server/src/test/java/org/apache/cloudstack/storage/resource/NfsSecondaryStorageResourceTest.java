@@ -18,6 +18,7 @@
  */
 package org.apache.cloudstack.storage.resource;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -47,7 +48,10 @@ import org.apache.cloudstack.storage.to.SnapshotObjectTO;
 import org.apache.cloudstack.storage.to.TemplateObjectTO;
 import org.apache.logging.log4j.Logger;
 import org.junit.Assert;
+import org.junit.Assume;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -63,6 +67,9 @@ import com.cloud.utils.net.NetUtils;
 
 @RunWith(MockitoJUnitRunner.class)
 public class NfsSecondaryStorageResourceTest {
+
+    @Rule
+    public TemporaryFolder tmp = new TemporaryFolder();
 
     @Spy
     private NfsSecondaryStorageResource resource;
@@ -406,5 +413,126 @@ public class NfsSecondaryStorageResourceTest {
         resource.deleteScreenshot(deleteCommandMock, File.separator + "path/to/file", "/root/");
 
         verify(resource).deleteLocalFile("/root/" + "path/to/file");
+    }
+
+    private File touch(File dir, String name) throws Exception {
+        File f = new File(dir, name);
+        Files.createFile(f.toPath());
+        return f;
+    }
+
+    @Test
+    public void deleteLocalFileTestPathWithParenthesesAndSpaces() throws Exception {
+        File f = touch(tmp.getRoot(), "Scheduler: Virtual Machine Backup for VirtualMachine (Ftp01)-17-12-26-07-00");
+        assertNull(resource.deleteLocalFile(f.getPath()));
+        assertFalse(f.exists());
+    }
+
+    @Test
+    public void deleteLocalFileTestDirectoryIsRemovedRecursively() throws Exception {
+        File dir = tmp.newFolder("dir (1)");
+        File sub = new File(dir, "sub");
+        assertTrue(sub.mkdir());
+        touch(sub, "file");
+        assertNull(resource.deleteLocalFile(dir.getPath()));
+        assertFalse(dir.exists());
+    }
+
+    @Test
+    public void deleteLocalFileTestMissingPathReturnsNull() {
+        assertNull(resource.deleteLocalFile(new File(tmp.getRoot(), "missing").getPath()));
+    }
+
+    @Test
+    public void deleteLocalFileTestLiteralStarIsNotAGlob() throws Exception {
+        File star = touch(tmp.getRoot(), "a*");
+        File other = touch(tmp.getRoot(), "ab");
+        assertNull(resource.deleteLocalFile(tmp.getRoot().getPath() + "/a*"));
+        assertFalse(star.exists());
+        assertTrue(other.exists());
+    }
+
+    @Test
+    public void deleteLocalFileTestSymlinkIsNotFollowed() throws Exception {
+        File target = tmp.newFolder("target");
+        File inner = touch(target, "keep");
+        Path link = new File(tmp.getRoot(), "link").toPath();
+        try {
+            Files.createSymbolicLink(link, target.toPath());
+        } catch (UnsupportedOperationException | java.io.IOException e) {
+            Assume.assumeNoException(e);
+        }
+        assertNull(resource.deleteLocalFile(link.toString()));
+        assertFalse(Files.exists(link, java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertTrue(inner.exists());
+    }
+
+    @Test
+    public void deleteLocalFilesContainingTestSpecialCharacterName() throws Exception {
+        File dir = tmp.getRoot();
+        File a = touch(dir, "snap (Ftp01)-1.qcow2");
+        File b = touch(dir, "snap (Ftp01)-1.qcow2.bak");
+        File c = touch(dir, "other.qcow2");
+        assertNull(resource.deleteLocalFilesContaining(dir.getPath(), "snap (Ftp01)-1"));
+        assertFalse(a.exists());
+        assertFalse(b.exists());
+        assertTrue(c.exists());
+    }
+
+    @Test
+    public void deleteLocalFilesContainingTestWildcardCharsAreLiteral() throws Exception {
+        File dir = tmp.getRoot();
+        String[] names = {"a*b", "axb", "a?b", "a[1]b", "a{x}b", "a;b"};
+        String[] parts = {"a*b", "a?b", "a[1]b", "a{x}b"};
+        for (String part : parts) {
+            for (String n : names) {
+                if (!new File(dir, n).exists()) {
+                    touch(dir, n);
+                }
+            }
+            assertNull(resource.deleteLocalFilesContaining(dir.getPath(), part));
+            for (String n : names) {
+                assertEquals(n, !n.equals(part), new File(dir, n).exists());
+            }
+        }
+    }
+
+    @Test
+    public void deleteLocalFilesContainingTestNoMatchReturnsNull() throws Exception {
+        File f = touch(tmp.getRoot(), "x");
+        assertNull(resource.deleteLocalFilesContaining(tmp.getRoot().getPath(), "nomatch"));
+        assertTrue(f.exists());
+    }
+
+    @Test
+    public void deleteLocalFilesContainingTestMissingDirectoryReturnsNull() {
+        assertNull(resource.deleteLocalFilesContaining(new File(tmp.getRoot(), "missing").getPath(), "x"));
+    }
+
+    @Test
+    public void deleteLocalFilesContainingTestEmptyNamePartSkipsDotfiles() throws Exception {
+        File dir = tmp.getRoot();
+        File x = touch(dir, "x");
+        File y = touch(dir, "y");
+        File hidden = touch(dir, ".hidden");
+        assertNull(resource.deleteLocalFilesContaining(dir.getPath(), ""));
+        assertFalse(x.exists());
+        assertFalse(y.exists());
+        assertTrue(hidden.exists());
+    }
+
+    @Test
+    public void deleteLocalFilesContainingTestFailureReturnsMessage() throws Exception {
+        Assume.assumeFalse("root".equals(System.getProperty("user.name")));
+        File dir = tmp.newFolder("ro");
+        touch(dir, "x");
+        assertTrue(dir.setWritable(false));
+        try {
+            String result = resource.deleteLocalFilesContaining(dir.getPath(), "x");
+            assertNotNull(result);
+            assertTrue(result.startsWith("Failed to delete file "));
+        } finally {
+            dir.setWritable(true);
+        }
     }
 }

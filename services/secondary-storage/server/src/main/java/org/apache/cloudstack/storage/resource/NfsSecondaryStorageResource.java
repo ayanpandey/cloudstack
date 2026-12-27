@@ -39,9 +39,13 @@ import java.io.UnsupportedEncodingException;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1816,7 +1820,7 @@ public class NfsSecondaryStorageResource extends ServerResourceBase implements S
             }
             // delete all files in the directory
             String lPath = absoluteSnapshotPath + "/*";
-            String result = deleteLocalFile(lPath);
+            String result = deleteLocalFilesContaining(absoluteSnapshotPath, "");
             if (result != null) {
                 String errMsg = "Failed to delete all Snapshots " + lPath + " , err=" + result;
                 logger.warn(errMsg);
@@ -2101,7 +2105,7 @@ public class NfsSecondaryStorageResource extends ServerResourceBase implements S
             }
             // delete snapshot in the directory if exists
             String lPath = absoluteSnapshotDirPath + "/*" + snapshotFile.getName() + "*";
-            String snapshotDeleteResult = deleteLocalFile(lPath);
+            String snapshotDeleteResult = deleteLocalFilesContaining(absoluteSnapshotDirPath, snapshotFile.getName());
             String checkpointDeleteResult = null;
             if (obj instanceof SnapshotObjectTO) {
                 checkpointDeleteResult = deleteCheckpointIfExists(obj, parent);
@@ -2403,17 +2407,102 @@ public class NfsSecondaryStorageResource extends ServerResourceBase implements S
 
     }
 
+    /**
+     * Deletes the given file or directory (recursively), without going through a shell, so the path is taken literally.
+     * Symbolic links are removed, not followed. A path that does not exist is not an error.
+     * @return null on success, an error message otherwise
+     */
     protected String deleteLocalFile(String fullPath) {
-        Script command = new Script("/bin/bash", logger);
-        command.add("-c");
-        command.add("rm -rf " + fullPath);
-        String result = command.execute();
+        String result = deleteRecursively(new File(fullPath));
         if (result != null) {
             String errMsg = "Failed to delete file " + fullPath + ", err=" + result;
             logger.warn(errMsg);
             return errMsg;
         }
         return null;
+    }
+
+    /**
+     * Deletes every entry in dirPath whose name contains namePart (plain substring, no wildcards). This is what
+     * the shell pattern dirPath/*namePart* did, except that nothing in namePart is special. Like the shell's *,
+     * entries whose name starts with a dot are skipped. A missing directory is not an error.
+     * @return null on success, an error message otherwise
+     */
+    protected String deleteLocalFilesContaining(String dirPath, String namePart) {
+        String errMsg = null;
+        File dir = new File(dirPath);
+        if (dir.isDirectory()) {
+            File[] entries = dir.listFiles();
+            if (entries == null) {
+                errMsg = "unable to list directory " + dirPath;
+            } else {
+                for (File entry : entries) {
+                    String name = entry.getName();
+                    if (name.startsWith(".") || !name.contains(namePart)) {
+                        continue;
+                    }
+                    String entryResult = deleteRecursively(entry);
+                    if (errMsg == null) {
+                        errMsg = entryResult;
+                    }
+                }
+            }
+        }
+        if (errMsg != null) {
+            errMsg = "Failed to delete file " + dirPath + "/*" + namePart + "*, err=" + errMsg;
+            logger.warn(errMsg);
+        }
+        return errMsg;
+    }
+
+    /**
+     * Like rm -rf: symbolic links are deleted and never followed, a missing path is ignored, and the remaining
+     * entries are still attempted after a failure.
+     * @return null on success, the first error message otherwise
+     */
+    private String deleteRecursively(File file) {
+        final String[] firstError = new String[1];
+        try {
+            Files.walkFileTree(file.toPath(), new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult visitFile(Path path, BasicFileAttributes attrs) {
+                    deleteEntry(path);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult visitFileFailed(Path path, IOException e) {
+                    if (!(e instanceof NoSuchFileException) && firstError[0] == null) {
+                        firstError[0] = path + ": " + e;
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult postVisitDirectory(Path path, IOException e) {
+                    if (e != null && !(e instanceof NoSuchFileException) && firstError[0] == null) {
+                        firstError[0] = path + ": " + e;
+                    }
+                    deleteEntry(path);
+                    return FileVisitResult.CONTINUE;
+                }
+
+                private void deleteEntry(Path path) {
+                    try {
+                        Files.deleteIfExists(path);
+                    } catch (IOException e) {
+                        if (firstError[0] == null) {
+                            firstError[0] = path + ": " + e;
+                        }
+                    }
+                }
+            });
+        } catch (IOException e) {
+            if (firstError[0] == null) {
+                firstError[0] = e.toString();
+            }
+        }
+        return firstError[0];
     }
 
     /**
